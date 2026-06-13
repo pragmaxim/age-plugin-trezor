@@ -1,14 +1,13 @@
-use age_core::format::{FileKey, Stanza};
+use age_core::format::{FileKey, Stanza, FILE_KEY_BYTES};
+use age_core::secrecy::ExposeSecret;
 use age_plugin::{
-    identity::{self, Callbacks, IdentityPluginV1},
+    identity::{self, IdentityPluginV1},
     print_new_identity,
     recipient::{self, RecipientPluginV1},
-    run_state_machine,
+    run_state_machine, Callbacks, PluginHandler,
 };
 use gumdrop::Options;
-use secrecy::ExposeSecret;
-use std::collections::HashMap;
-use std::convert::TryInto;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 const PLUGIN_NAME: &str = "trezor";
@@ -17,73 +16,66 @@ const RECIPIENT_TAG: &str = PLUGIN_NAME;
 struct RecipientPlugin;
 
 impl RecipientPluginV1 for RecipientPlugin {
-    fn add_recipients<'a, I: Iterator<Item = &'a str>>(
+    fn add_recipient(
         &mut self,
-        recipients: I,
-    ) -> Result<(), Vec<recipient::Error>> {
-        let errors = recipients
-            .enumerate()
-            .filter_map(|(index, recipient)| {
-                if recipient.contains(PLUGIN_NAME) {
-                    // A real plugin would store the recipient here.
-                    None
-                } else {
-                    Some(recipient::Error::Recipient {
-                        index,
-                        message: "invalid recipient".to_owned(),
-                    })
-                }
-            })
-            .collect::<Vec<_>>();
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
+        _index: usize,
+        _plugin_name: &str,
+        _bytes: &[u8],
+    ) -> Result<(), recipient::Error> {
+        // A real plugin would store the recipient here.
+        Ok(())
     }
 
-    fn wrap_file_key(&mut self, file_key: &FileKey) -> Result<Vec<Stanza>, Vec<recipient::Error>> {
-        // A real plugin would wrap the file key here.
-        Ok(vec![Stanza {
-            tag: RECIPIENT_TAG.to_owned(),
-            args: vec!["does".to_owned(), "nothing".to_owned()],
-            body: file_key.expose_secret().to_vec(),
-        }])
+    fn add_identity(
+        &mut self,
+        _index: usize,
+        _plugin_name: &str,
+        _bytes: &[u8],
+    ) -> Result<(), recipient::Error> {
+        // A real plugin would store the identity here.
+        Ok(())
+    }
+
+    fn labels(&mut self) -> HashSet<String> {
+        HashSet::new()
+    }
+
+    fn wrap_file_keys(
+        &mut self,
+        file_keys: Vec<FileKey>,
+        _callbacks: impl Callbacks<recipient::Error>,
+    ) -> io::Result<Result<Vec<Vec<Stanza>>, Vec<recipient::Error>>> {
+        // A real plugin would wrap the file keys here.
+        Ok(Ok(file_keys
+            .into_iter()
+            .map(|file_key| {
+                vec![Stanza {
+                    tag: RECIPIENT_TAG.to_owned(),
+                    args: vec!["does".to_owned(), "nothing".to_owned()],
+                    body: file_key.expose_secret().to_vec(),
+                }]
+            })
+            .collect()))
     }
 }
 
 struct IdentityPlugin;
 
 impl IdentityPluginV1 for IdentityPlugin {
-    fn add_identities<'a, I: Iterator<Item = &'a str>>(
+    fn add_identity(
         &mut self,
-        identities: I,
-    ) -> Result<(), Vec<identity::Error>> {
-        let errors = identities
-            .enumerate()
-            .filter_map(|(index, identity)| {
-                if identity.contains(&PLUGIN_NAME.to_uppercase()) {
-                    // A real plugin would store the identity.
-                    None
-                } else {
-                    Some(identity::Error::Identity {
-                        index,
-                        message: "invalid identity".to_owned(),
-                    })
-                }
-            })
-            .collect::<Vec<_>>();
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
+        _index: usize,
+        _plugin_name: &str,
+        _bytes: &[u8],
+    ) -> Result<(), identity::Error> {
+        // A real plugin would store the identity here.
+        Ok(())
     }
 
     fn unwrap_file_keys(
         &mut self,
         files: Vec<Vec<Stanza>>,
-        mut callbacks: impl Callbacks,
+        mut callbacks: impl Callbacks<identity::Error>,
     ) -> io::Result<HashMap<usize, Result<FileKey, Vec<identity::Error>>>> {
         let mut file_keys = HashMap::with_capacity(files.len());
         for (file_index, stanzas) in files.into_iter().enumerate() {
@@ -92,15 +84,33 @@ impl IdentityPluginV1 for IdentityPlugin {
                 if stanza.tag == RECIPIENT_TAG {
                     // A real plugin would attempt to unwrap the file key with the stored
                     // identities.
-                    // let _ = callbacks.message("This identity does nothing!")?;
-                    file_keys.entry(file_index).or_insert(Ok(FileKey::from(
-                        TryInto::<[u8; 16]>::try_into(&stanza.body[..]).unwrap(),
-                    )));
+                    if stanza.body.len() == FILE_KEY_BYTES {
+                        file_keys.entry(file_index).or_insert_with(|| {
+                            Ok(FileKey::init_with_mut(|file_key| {
+                                file_key.copy_from_slice(&stanza.body);
+                            }))
+                        });
+                    }
                     break;
                 }
             }
         }
         Ok(file_keys)
+    }
+}
+
+struct Handler;
+
+impl PluginHandler for Handler {
+    type RecipientV1 = RecipientPlugin;
+    type IdentityV1 = IdentityPlugin;
+
+    fn recipient_v1(self) -> io::Result<Self::RecipientV1> {
+        Ok(RecipientPlugin)
+    }
+
+    fn identity_v1(self) -> io::Result<Self::IdentityV1> {
+        Ok(IdentityPlugin)
     }
 }
 
@@ -120,7 +130,7 @@ fn main() -> io::Result<()> {
     let opts = PluginOptions::parse_args_default_or_exit();
 
     if let Some(state_machine) = opts.age_plugin {
-        run_state_machine(&state_machine, || RecipientPlugin, || IdentityPlugin)
+        run_state_machine(&state_machine, Handler)
     } else {
         let identity = opts.identity.unwrap();
         let recipient = "<pubkey>";
